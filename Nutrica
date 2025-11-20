@@ -1,0 +1,654 @@
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, 
+  signInAnonymously, 
+  onAuthStateChanged,
+  signInWithCustomToken
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  collection, 
+  addDoc, 
+  query, 
+  orderBy, 
+  onSnapshot, 
+  serverTimestamp,
+  deleteDoc,
+  doc,
+  setDoc
+} from 'firebase/firestore';
+import { 
+  Activity, 
+  Utensils, 
+  History, 
+  Trash2, 
+  Calculator,
+  Droplet,
+  Search,
+  Plus,
+  Flame,
+  ChefHat,
+  Settings,
+  TrendingUp,
+  AlertTriangle,
+  ScanBarcode,
+  Loader2
+} from 'lucide-react';
+
+// --- 1. CONFIGURACIÓN FIREBASE ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'nutric-twa';
+
+// --- 2. UTILIDADES API OPEN FOOD FACTS ---
+const searchOpenFoodFacts = async (term) => {
+  if (!term || term.length < 3) return [];
+  try {
+    const response = await fetch(
+      `https://es.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(term)}&search_simple=1&action=process&json=1&page_size=10&fields=product_name,nutriments,image_front_small_url,_id`
+    );
+    const data = await response.json();
+    return data.products.map(p => ({
+      id: p._id,
+      name: p.product_name || "Producto desconocido",
+      carbs: p.nutriments?.carbohydrates_100g || 0,
+      cals: p.nutriments?.['energy-kcal_100g'] || 0,
+      image: p.image_front_small_url,
+      gi: null, // OFF casi nunca tiene IG
+      portion: 100,
+      unit: 'g',
+      source: 'OFF'
+    }));
+  } catch (e) {
+    console.error("OFF Error:", e);
+    return [];
+  }
+};
+
+// --- 3. COMPONENTES UI ---
+
+const Card = ({ children, className = "" }) => (
+  <div className={`bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-slate-100 dark:border-slate-700 p-4 ${className}`}>
+    {children}
+  </div>
+);
+
+const Button = ({ onClick, children, variant = "primary", className = "", disabled = false, size="md" }) => {
+  const sizes = { sm: "py-1.5 px-3 text-sm", md: "py-3 px-4" }
+  const baseStyle = `w-full rounded-lg font-medium transition-all active:scale-95 flex items-center justify-center gap-2 ${sizes[size]}`;
+  const variants = {
+    primary: "bg-blue-600 text-white hover:bg-blue-700 shadow-md shadow-blue-200 dark:shadow-none",
+    secondary: "bg-slate-100 text-slate-700 dark:bg-slate-700 dark:text-slate-200 hover:bg-slate-200",
+    danger: "bg-red-50 text-red-600 dark:bg-red-900/20 dark:text-red-400",
+    warning: "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400"
+  };
+  
+  return (
+    <button 
+      onClick={onClick} 
+      disabled={disabled}
+      className={`${baseStyle} ${variants[variant]} ${className} ${disabled ? 'opacity-50 cursor-not-allowed' : ''}`}
+    >
+      {children}
+    </button>
+  );
+};
+
+const Input = ({ label, value, onChange, type = "number", placeholder, unit, warning }) => (
+  <div className="mb-3 w-full">
+    <div className="flex justify-between items-center mb-1">
+      <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide">
+        {label}
+      </label>
+      {warning && <span className="text-[10px] text-amber-500 font-bold flex items-center gap-1"><AlertTriangle size={10} /> {warning}</span>}
+    </div>
+    <div className="relative">
+      <input
+        type={type}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        className={`w-full bg-slate-50 dark:bg-slate-900 border rounded-lg py-3 px-4 text-lg font-medium focus:ring-2 focus:ring-blue-500 focus:outline-none transition-all text-slate-900 dark:text-white ${warning ? 'border-amber-400' : 'border-slate-200 dark:border-slate-700'}`}
+      />
+      {unit && (
+        <span className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 text-sm font-medium">
+          {unit}
+        </span>
+      )}
+    </div>
+  </div>
+);
+
+const ProgressBar = ({ current, max, colorClass = "bg-blue-500", label, unit }) => {
+  const percentage = Math.min((current / max) * 100, 100);
+  return (
+    <div className="mb-4">
+      <div className="flex justify-between text-sm mb-1">
+        <span className="font-medium text-slate-600 dark:text-slate-300">{label}</span>
+        <span className="text-slate-500">{Math.round(current)} / {Math.round(max)} {unit}</span>
+      </div>
+      <div className="h-3 w-full bg-slate-100 dark:bg-slate-700 rounded-full overflow-hidden">
+        <div 
+          className={`h-full ${colorClass} transition-all duration-500`} 
+          style={{ width: `${percentage}%` }}
+        />
+      </div>
+    </div>
+  );
+};
+
+// --- 4. LÓGICA DE PERFIL ---
+
+const ProfileScreen = ({ userProfile, onSaveProfile }) => {
+  const [formData, setFormData] = useState(userProfile || {
+    weight: '', height: '', age: '', gender: 'male', activity: '1.2', icr: '15'
+  });
+
+  const calculateBMR = () => {
+    const w = parseFloat(formData.weight);
+    const h = parseFloat(formData.height);
+    const a = parseFloat(formData.age);
+    if (!w || !h || !a) return 0;
+    let s = formData.gender === 'male' ? 5 : -161;
+    return (10 * w) + (6.25 * h) - (5 * a) + s;
+  };
+
+  const tdee = calculateBMR() * parseFloat(formData.activity);
+
+  return (
+    <div className="space-y-6 animate-in fade-in slide-in-from-bottom-4">
+      <Card>
+        <div className="flex items-center gap-2 mb-4 text-slate-700 dark:text-slate-200">
+          <Settings size={20} />
+          <h2 className="font-bold text-lg">Configuración del Paciente</h2>
+        </div>
+        
+        <div className="grid grid-cols-2 gap-3">
+          <Input label="Peso" value={formData.weight} onChange={v => setFormData({...formData, weight: v})} unit="kg" />
+          <Input label="Altura" value={formData.height} onChange={v => setFormData({...formData, height: v})} unit="cm" />
+          <Input label="Edad" value={formData.age} onChange={v => setFormData({...formData, age: v})} unit="años" />
+          
+          <div className="mb-3">
+            <label className="block text-xs font-semibold text-slate-500 mb-1 uppercase">Sexo</label>
+            <select 
+              value={formData.gender}
+              onChange={e => setFormData({...formData, gender: e.target.value})}
+              className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg py-3 px-4 text-slate-900 dark:text-white"
+            >
+              <option value="male">Hombre</option>
+              <option value="female">Mujer</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="mb-3">
+          <label className="block text-xs font-semibold text-slate-500 mb-1 uppercase">Nivel de Actividad</label>
+          <select 
+            value={formData.activity}
+            onChange={e => setFormData({...formData, activity: e.target.value})}
+            className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg py-3 px-4 text-slate-900 dark:text-white"
+          >
+            <option value="1.2">Sedentario</option>
+            <option value="1.375">Ligero</option>
+            <option value="1.55">Moderado</option>
+            <option value="1.725">Alto</option>
+          </select>
+        </div>
+
+        <Input label="Ratio Insulina (ICR)" value={formData.icr} onChange={v => setFormData({...formData, icr: v})} unit="g/u" />
+        
+        <div className="p-4 bg-blue-50 dark:bg-blue-900/20 rounded-lg mb-4">
+          <div className="flex justify-between items-center">
+            <span className="text-sm font-medium text-blue-700 dark:text-blue-300">TDEE (Mantenimiento)</span>
+            <span className="text-xl font-bold text-blue-700 dark:text-blue-300">{tdee.toFixed(0)} kcal</span>
+          </div>
+        </div>
+
+        <Button onClick={() => onSaveProfile({ ...formData, tdee: tdee.toFixed(0) })}>Guardar Perfil</Button>
+      </Card>
+    </div>
+  );
+};
+
+// --- 5. MEAL TRACKER CON OPEN FOOD FACTS ---
+
+const MealTracker = ({ userProfile, onSaveMeal, todayMeals }) => {
+  const [searchTerm, setSearchTerm] = useState('');
+  const [searchResults, setSearchResults] = useState([]);
+  const [isSearching, setIsSearching] = useState(false);
+  const [selectedFood, setSelectedFood] = useState(null);
+  
+  // Edit Mode State
+  const [editGi, setEditGi] = useState('');
+  const [editQuantity, setEditQuantity] = useState('');
+  
+  const [mealType, setMealType] = useState('lunch');
+  const [cart, setCart] = useState([]);
+
+  // Debounce Search
+  useEffect(() => {
+    const timer = setTimeout(async () => {
+      if (searchTerm.length >= 3) {
+        setIsSearching(true);
+        const results = await searchOpenFoodFacts(searchTerm);
+        setSearchResults(results);
+        setIsSearching(false);
+      } else {
+        setSearchResults([]);
+      }
+    }, 600); // 600ms debounce
+
+    return () => clearTimeout(timer);
+  }, [searchTerm]);
+
+  const handleSelectFood = (food) => {
+    setSelectedFood(food);
+    setEditQuantity('');
+    // Pre-fill GI if we had a local database, otherwise empty
+    setEditGi(food.gi || ''); 
+    setSearchTerm('');
+    setSearchResults([]);
+  };
+
+  const addToCart = () => {
+    if (!selectedFood || !editQuantity) return;
+    
+    // VALIDACIÓN CLÍNICA
+    const finalGi = parseFloat(editGi) || 0;
+    const factor = parseFloat(editQuantity) / 100; // OFF da datos por 100g
+    
+    const item = {
+      ...selectedFood,
+      realQuantity: parseFloat(editQuantity),
+      realCarbs: (selectedFood.carbs * factor).toFixed(1),
+      realCals: (selectedFood.cals * factor).toFixed(0),
+      realGL: ((finalGi * (selectedFood.carbs * factor)) / 100).toFixed(1),
+      usedGi: finalGi,
+      tempId: Date.now()
+    };
+
+    setCart([...cart, item]);
+    setSelectedFood(null);
+    setEditQuantity('');
+    setEditGi('');
+  };
+
+  const removeFromCart = (id) => setCart(cart.filter(item => item.tempId !== id));
+
+  const cartTotals = useMemo(() => {
+    return cart.reduce((acc, item) => ({
+      carbs: acc.carbs + parseFloat(item.realCarbs),
+      cals: acc.cals + parseFloat(item.realCals),
+      gl: acc.gl + parseFloat(item.realGL)
+    }), { carbs: 0, cals: 0, gl: 0 });
+  }, [cart]);
+
+  const suggestedInsulin = useMemo(() => {
+    if (!userProfile?.icr || cartTotals.carbs === 0) return 0;
+    return (cartTotals.carbs / parseFloat(userProfile.icr)).toFixed(1);
+  }, [cartTotals, userProfile]);
+
+  const handleSaveLog = () => {
+    onSaveMeal({
+      type: 'meal',
+      mealType,
+      foods: cart,
+      totals: cartTotals,
+      insulinSuggested: suggestedInsulin,
+      timestamp: serverTimestamp()
+    });
+    setCart([]);
+  };
+
+  const getGLStatus = (gl) => {
+    if (gl < 15) return { text: 'Baja', color: 'bg-green-500' };
+    if (gl < 35) return { text: 'Media', color: 'bg-yellow-500' };
+    return { text: 'Alta', color: 'bg-red-500' };
+  };
+
+  return (
+    <div className="space-y-6 animate-in fade-in slide-in-from-bottom-4 pb-20">
+      <div className="flex gap-2 overflow-x-auto pb-2 hide-scrollbar">
+        {['breakfast', 'lunch', 'snack', 'dinner'].map(t => (
+          <button
+            key={t}
+            onClick={() => setMealType(t)}
+            className={`px-4 py-2 rounded-full text-sm font-medium whitespace-nowrap transition-colors ${
+              mealType === t 
+                ? 'bg-blue-600 text-white' 
+                : 'bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            {t === 'breakfast' ? 'Desayuno' : t === 'lunch' ? 'Comida' : t === 'snack' ? 'Merienda' : 'Cena'}
+          </button>
+        ))}
+      </div>
+
+      <Card className="relative overflow-visible">
+        <h3 className="font-bold text-lg mb-4 flex items-center gap-2">
+          <Search size={20} className="text-blue-600" />
+          Buscar en OpenFoodFacts
+        </h3>
+
+        <div className="relative mb-4">
+          <input
+            type="text"
+            value={searchTerm}
+            onChange={e => setSearchTerm(e.target.value)}
+            placeholder="Ej: Arroz, Hacendado, Cola..."
+            className="w-full pl-10 pr-10 py-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none text-slate-900 dark:text-white"
+          />
+          <div className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400">
+            {isSearching ? <Loader2 className="animate-spin" size={18} /> : <ScanBarcode size={18} />}
+          </div>
+          
+          {searchResults.length > 0 && (
+            <div className="absolute z-20 top-full left-0 right-0 mt-1 bg-white dark:bg-slate-800 rounded-lg shadow-xl border border-slate-100 dark:border-slate-700 max-h-60 overflow-y-auto">
+              {searchResults.map(food => (
+                <button
+                  key={food.id}
+                  onClick={() => handleSelectFood(food)}
+                  className="w-full text-left p-3 hover:bg-blue-50 dark:hover:bg-slate-700 border-b border-slate-50 dark:border-slate-700 flex items-center gap-3"
+                >
+                  {food.image ? (
+                    <img src={food.image} alt="" className="w-10 h-10 object-cover rounded bg-slate-100" />
+                  ) : (
+                    <div className="w-10 h-10 bg-slate-200 rounded flex items-center justify-center"><Utensils size={16}/></div>
+                  )}
+                  <div>
+                    <div className="font-medium text-slate-800 dark:text-slate-200 text-sm line-clamp-1">{food.name}</div>
+                    <div className="text-xs text-slate-500">
+                      {food.cals} kcal • {food.carbs}g HC / 100g
+                    </div>
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {selectedFood && (
+          <div className="mb-4 p-4 bg-blue-50 dark:bg-slate-900 rounded-xl border border-blue-100 dark:border-slate-700 shadow-sm">
+            <div className="flex justify-between items-start mb-4">
+              <div className="flex items-center gap-3">
+                 {selectedFood.image && <img src={selectedFood.image} className="w-12 h-12 rounded-lg object-cover bg-white" />}
+                 <div>
+                    <span className="font-bold text-blue-900 dark:text-blue-100 block leading-tight">{selectedFood.name}</span>
+                    <span className="text-xs text-blue-600 dark:text-blue-400">
+                      Por 100g: {selectedFood.carbs}g Carbos • {selectedFood.cals} kcal
+                    </span>
+                 </div>
+              </div>
+              <button onClick={() => setSelectedFood(null)} className="text-slate-400 hover:text-red-500">
+                <Trash2 size={18} />
+              </button>
+            </div>
+            
+            <div className="grid grid-cols-2 gap-4">
+               <Input 
+                label="Cantidad (g/ml)" 
+                value={editQuantity} 
+                onChange={setEditQuantity} 
+                placeholder="Ej: 150" 
+              />
+              <Input 
+                label="Índice Glucémico" 
+                value={editGi} 
+                onChange={setEditGi} 
+                placeholder="Ej: 50"
+                warning={!editGi ? "Requerido" : null}
+              />
+            </div>
+            
+            {!editGi && (
+              <p className="text-[10px] text-amber-600 mb-3 bg-amber-50 p-2 rounded border border-amber-100">
+                <AlertTriangle size={10} className="inline mr-1"/>
+                OFF no proporciona IG. Debes ingresarlo para calcular la Carga Glucémica.
+              </p>
+            )}
+
+            <Button onClick={addToCart} size="md" disabled={!editQuantity || !editGi}>
+              <Plus size={18} /> Agregar al Plato
+            </Button>
+          </div>
+        )}
+
+        {cart.length > 0 && (
+          <div className="space-y-2 mb-6">
+            {cart.map(item => (
+              <div key={item.tempId} className="flex justify-between items-center text-sm py-2 border-b border-slate-100 dark:border-slate-700">
+                <div>
+                  <span className="font-medium block text-slate-800 dark:text-slate-200">{item.name}</span>
+                  <span className="text-xs text-slate-500">
+                    {item.realQuantity}g • {item.realCarbs}g HC • <span className="text-amber-600 font-bold">IG {item.usedGi}</span>
+                  </span>
+                </div>
+                <button onClick={() => removeFromCart(item.tempId)} className="text-slate-300 hover:text-red-500">
+                  <Trash2 size={16} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {cart.length > 0 && (
+          <div className="bg-slate-900 text-white p-5 rounded-xl shadow-lg mt-4">
+             <div className="grid grid-cols-3 gap-4 mb-4 text-center">
+               <div>
+                 <div className="text-2xl font-bold">{cartTotals.cals.toFixed(0)}</div>
+                 <div className="text-[10px] uppercase text-slate-400 font-bold tracking-wider">Kcal</div>
+               </div>
+               <div>
+                 <div className="text-2xl font-bold">{cartTotals.carbs.toFixed(0)}<span className="text-sm font-normal">g</span></div>
+                 <div className="text-[10px] uppercase text-slate-400 font-bold tracking-wider">Carbos</div>
+               </div>
+               <div>
+                 <div className={`text-2xl font-bold inline-block px-2 rounded ${getGLStatus(cartTotals.gl).color}`}>
+                   {cartTotals.gl.toFixed(0)}
+                 </div>
+                 <div className="text-[10px] uppercase text-slate-400 font-bold tracking-wider">Carga G.</div>
+               </div>
+             </div>
+
+             {userProfile?.icr && (
+               <div className="flex items-center justify-between bg-slate-800 p-3 rounded-lg border border-slate-700 mb-4">
+                 <div className="flex items-center gap-2 text-blue-400">
+                   <Droplet size={18} className="fill-current" />
+                   <span className="text-sm font-bold">Bolo Sugerido</span>
+                 </div>
+                 <div className="text-2xl font-black text-white">
+                   {suggestedInsulin} <span className="text-sm font-normal text-slate-400">u</span>
+                 </div>
+               </div>
+             )}
+
+             <Button onClick={handleSaveLog} variant="primary" className="bg-emerald-600 hover:bg-emerald-700 text-white shadow-none">
+               Confirmar Comida
+             </Button>
+          </div>
+        )}
+      </Card>
+
+      <Dashboard todayMeals={todayMeals} userProfile={userProfile} />
+    </div>
+  );
+};
+
+const Dashboard = ({ todayMeals, userProfile }) => {
+  const totals = todayMeals.reduce((acc, m) => ({
+    cals: acc.cals + m.totals.cals,
+    carbs: acc.carbs + m.totals.carbs,
+    gl: acc.gl + m.totals.gl
+  }), { cals: 0, carbs: 0, gl: 0 });
+
+  const tdee = userProfile?.tdee ? parseFloat(userProfile.tdee) : 2000;
+  
+  const mealsData = ['breakfast', 'lunch', 'snack', 'dinner'].map(type => {
+    const meal = todayMeals.find(m => m.mealType === type);
+    return { type, gl: meal ? meal.totals.gl : 0 };
+  });
+
+  const maxGL = Math.max(...mealsData.map(m => m.gl), 50);
+
+  return (
+    <div className="space-y-6">
+      <Card>
+        <h3 className="font-bold text-lg mb-4 flex items-center gap-2">
+          <Flame size={20} className="text-orange-500" />
+          Balance Diario
+        </h3>
+        <ProgressBar 
+          current={totals.cals} 
+          max={tdee} 
+          unit="kcal" 
+          label="Calorías Ingeridas" 
+          colorClass={totals.cals > tdee ? "bg-red-500" : "bg-orange-500"}
+        />
+      </Card>
+
+      <Card>
+        <h3 className="font-bold text-lg mb-4 flex items-center gap-2">
+          <Activity size={20} className="text-purple-500" />
+          Impacto Glucémico
+        </h3>
+        <div className="h-40 flex items-end justify-between gap-2 px-2">
+          {mealsData.map((d) => (
+            <div key={d.type} className="flex flex-col items-center w-full group">
+              <div className="relative w-full flex justify-center">
+                <div 
+                  className={`w-full max-w-[2rem] rounded-t-lg transition-all duration-700 ${
+                    d.gl < 15 ? 'bg-green-400' : d.gl < 35 ? 'bg-yellow-400' : 'bg-red-400'
+                  } ${d.gl === 0 ? 'h-1 bg-slate-100 dark:bg-slate-700' : ''}`}
+                  style={{ height: d.gl > 0 ? `${(d.gl / maxGL) * 100}px` : '4px' }}
+                >
+                  {d.gl > 0 && (
+                    <span className="absolute -top-6 left-1/2 -translate-x-1/2 text-xs font-bold text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 px-1 rounded border border-slate-100 dark:border-slate-700">
+                      {Math.round(d.gl)}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <span className="text-[10px] uppercase font-bold text-slate-400 mt-2">
+                {d.type.substring(0, 3)}
+              </span>
+            </div>
+          ))}
+        </div>
+      </Card>
+    </div>
+  );
+};
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [userProfile, setUserProfile] = useState(null);
+  const [activeTab, setActiveTab] = useState('food');
+  const [todayMeals, setTodayMeals] = useState([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const init = async () => {
+      if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+        await signInWithCustomToken(auth, __initial_auth_token);
+      } else {
+        await signInAnonymously(auth);
+      }
+      if (window.Telegram?.WebApp) {
+        window.Telegram.WebApp.ready();
+        window.Telegram.WebApp.expand();
+      }
+    };
+    init();
+    return onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      if(!u) setLoading(false);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    const unsubProfile = onSnapshot(doc(db, 'artifacts', appId, 'users', user.uid, 'profile', 'main'), (doc) => {
+      if (doc.exists()) setUserProfile(doc.data());
+      else setActiveTab('profile');
+    });
+
+    const q = query(
+      collection(db, 'artifacts', appId, 'users', user.uid, 'meals'),
+      orderBy('timestamp', 'desc')
+    );
+
+    const unsubMeals = onSnapshot(q, (snapshot) => {
+      const meals = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+      const today = new Date().toDateString();
+      setTodayMeals(meals.filter(m => m.timestamp?.toDate().toDateString() === today));
+      setLoading(false);
+    });
+
+    return () => { unsubProfile(); unsubMeals(); };
+  }, [user]);
+
+  const saveProfile = async (data) => {
+    if (!user) return;
+    await setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'profile', 'main'), data);
+    setActiveTab('food');
+  };
+
+  const saveMeal = async (data) => {
+    if (!user) return;
+    await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'meals'), data);
+  };
+
+  if (loading) return (
+    <div className="h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-900">
+      <Activity className="animate-spin text-blue-500" size={32} />
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100 pb-24 font-sans">
+      <header className="bg-white dark:bg-slate-800 p-4 sticky top-0 z-10 border-b border-slate-200 dark:border-slate-700 shadow-sm flex justify-between items-center">
+        <h1 className="font-black text-xl tracking-tight text-blue-600 flex items-center gap-2">
+          <Droplet size={24} className="fill-current" />
+          Nutric<span className="text-slate-400 font-light">TWA</span>
+        </h1>
+        {userProfile && (
+          <div className="text-xs text-right">
+            <div className="font-bold text-slate-800 dark:text-slate-200">{userProfile.tdee} kcal</div>
+            <div className="text-slate-400">ICR 1:{userProfile.icr}</div>
+          </div>
+        )}
+      </header>
+
+      <main className="p-4 max-w-md mx-auto">
+        {activeTab === 'profile' && <ProfileScreen userProfile={userProfile} onSaveProfile={saveProfile} />}
+        {activeTab === 'food' && (
+          userProfile 
+            ? <MealTracker userProfile={userProfile} onSaveMeal={saveMeal} todayMeals={todayMeals} />
+            : <div className="text-center p-8 text-slate-500">Configura tu perfil primero</div>
+        )}
+      </main>
+
+      <nav className="fixed bottom-0 left-0 right-0 bg-white dark:bg-slate-800 border-t border-slate-200 dark:border-slate-700 pb-safe pt-2 px-6 flex justify-between items-center z-20 max-w-md mx-auto">
+        <NavBtn active={activeTab === 'food'} onClick={() => setActiveTab('food')} icon={<Utensils size={24} />} label="Diario" />
+        <NavBtn active={activeTab === 'profile'} onClick={() => setActiveTab('profile')} icon={<Settings size={24} />} label="Perfil" />
+      </nav>
+    </div>
+  );
+}
+
+const NavBtn = ({ active, onClick, icon, label }) => (
+  <button 
+    onClick={onClick}
+    className={`flex flex-col items-center gap-1 p-2 transition-colors ${
+      active ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400 dark:text-slate-500 hover:text-slate-600'
+    }`}
+  >
+    {icon}
+    <span className="text-[10px] font-medium uppercase tracking-wide">{label}</span>
+  </button>
+);
+
+
